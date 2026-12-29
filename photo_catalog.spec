@@ -4,12 +4,14 @@
 #  Użycie:  pyinstaller photo_catalog.spec
 # =============================================================================
 
+from PyInstaller.utils.hooks import collect_dynamic_libs
+
 block_cipher = None
 
 a = Analysis(
     ['main.py'],
     pathex=['.'],
-    binaries=[],
+    binaries=collect_dynamic_libs('pillow_heif'),
     datas=[
         ('resources', 'resources'),
     ],
@@ -25,6 +27,10 @@ a = Analysis(
         'PIL.Image',
         'PIL.ImageOps',
         'PIL.ExifTags',
+        'PIL.ImageDraw',
+        'pillow_heif',
+        '_pillow_heif',
+        'send2trash',
         # exifread
         'exifread',
         'exifread.tags',

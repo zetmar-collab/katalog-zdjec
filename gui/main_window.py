@@ -1,551 +1,677 @@
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QSettings
+from PyQt5.QtCore import QSettings, Qt
 from PyQt5.QtWidgets import (
-    QMainWindow, QSplitter, QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
-    QFileDialog, QStatusBar, QAction, QMessageBox,
-    QProgressBar, QLabel, QActionGroup, QComboBox
+    QAction, QActionGroup, QApplication, QComboBox, QFileDialog, QHBoxLayout, QInputDialog,
+    QLabel, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QSplitter,
+    QStatusBar, QVBoxLayout, QWidget,
 )
 
-from core.database import init_db, get_all_weeks, get_photos_by_week, upsert_photo, get_photo_by_path
-from core.scanner import scan_directory
-from core.organizer import organize_photos
-from gui.folder_tree import FolderTree
-from gui.thumbnail_grid import ThumbnailGrid
+from core.actions import (
+    delete_photos, empty_trash, last_operation, move_photos, trash_count, undo_last,
+)
+from core.database import (
+    add_tags, all_cameras, get_all_months, get_all_weeks, get_photo_by_path,
+    get_photos_by_month, get_photos_by_week, get_photos_by_year, get_tags, init_db,
+    remove_tag, search_photos, set_favorite, update_rotation,
+)
+from core.events import group_events
+from core.gps import open_on_map
+from core.importer import copy_files, find_catalog_duplicates, find_media, split_duplicates
+from core.organizer import plan_organize
+from core.scanner import SUPPORTED_EXTENSIONS, scan_catalog
+from gui.filter_bar import FilterBar
+from gui.folder_tree import FolderTree, week_label
 from gui.image_viewer import ImageViewer
+from gui.import_dialog import ImportDialog
+from gui.organize_dialog import OrganizeDialog
+from gui.tasks import Task
 from gui.themes import apply_dark_theme, apply_light_theme
+from gui.thumbnail_grid import ThumbnailGrid
 
-
-def _ask_about_duplicates(parent, duplicates, src_files):
-    """
-    Pokazuje ostrzeżenie o duplikatach.
-    Zwraca przefiltrowaną listę plików do importu lub None jeśli anulowano.
-    """
-    dup_names = {name for name, _ in duplicates}
-    lines = []
-    for name, existing_path in duplicates[:15]:
-        lines.append(f"• {name}\n      już w: {existing_path}")
-    if len(duplicates) > 15:
-        lines.append(f"  … i {len(duplicates) - 15} więcej")
-
-    msg = QMessageBox(parent)
-    msg.setWindowTitle("Wykryto zduplikowane zdjęcia")
-    msg.setIcon(QMessageBox.Warning)
-    msg.setText(
-        f"<b>{len(duplicates)} z wybranych zdjęć jest już w katalogu.</b><br><br>"
-        "Co zrobić ze zduplikowanymi plikami?"
-    )
-    msg.setDetailedText("\n".join(lines))
-
-    skip_btn = msg.addButton("Pomiń zduplikowane", QMessageBox.AcceptRole)
-    import_btn = msg.addButton("Importuj wszystkie", QMessageBox.AcceptRole)
-    msg.addButton("Anuluj", QMessageBox.RejectRole)
-    msg.exec_()
-
-    clicked = msg.clickedButton()
-    if clicked == skip_btn:
-        return [f for f in src_files if f.name not in dup_names]
-    elif clicked == import_btn:
-        return src_files
-    else:
-        return None  # anuluj
-
-
-class ScanWorker(QThread):
-    progress = pyqtSignal(int, int, str)
-    finished = pyqtSignal()
-    error = pyqtSignal(str)
-
-    def __init__(self, root, db_path):
-        super().__init__()
-        self._root = root
-        self._db_path = db_path
-
-    def run(self):
-        try:
-            import sqlite3
-            conn = sqlite3.connect(self._db_path)
-            conn.row_factory = sqlite3.Row
-
-            def callback(current, total, name):
-                self.progress.emit(current, total, name)
-
-            for photo in scan_directory(self._root, callback):
-                upsert_photo(conn, photo)
-
-            conn.close()
-            self.finished.emit()
-        except Exception as e:
-            self.error.emit(str(e))
+DB_NAME = ".photo_catalog.db"
+MONTHS = ["Styczeń", "Luty", "Marzec", "Kwiecień", "Maj", "Czerwiec", "Lipiec",
+          "Sierpień", "Wrzesień", "Październik", "Listopad", "Grudzień"]
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, settings=None, prompt=True):
         super().__init__()
         self.setWindowTitle("Katalog Zdjęć")
-        self.resize(1100, 700)
-
-        self._settings = QSettings("PhotoCatalog", "PhotoCatalog")
-        self._db_conn = None
+        self.resize(1200, 760)
+        self._settings = settings or QSettings("PhotoCatalog", "PhotoCatalog")
+        self.conn = None
         self._db_path = None
-        self._catalog_root = None
-        self._scan_worker = None
-        self._pending_organize = False  # ustaw True po imporcie → auto-organizacja po skanie
+        self._root = None
+        self._task = None
+        self._view = None
+        self._guarded = []  # elementy wyłączane na czas zadania w tle
 
         self._build_ui()
         self._build_menu()
-        self._apply_saved_theme()
-        self._restore_or_prompt()
+        self._apply_theme(self._settings.value("theme", "light"))
+        if prompt:
+            self._restore_or_prompt()
+
+    # ------------------------------------------------------------------ budowa
 
     def _build_ui(self):
-        central = QWidget()
-        self.setCentralWidget(central)
-        root_layout = QVBoxLayout(central)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-
         splitter = QSplitter(Qt.Horizontal)
+        self.setCentralWidget(splitter)
 
-        # Left panel
         left = QWidget()
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(4, 4, 4, 4)
-
-        self._folder_tree = FolderTree()
-        self._folder_tree.week_selected.connect(self._on_week_selected)
-        self._folder_tree.week_delete_requested.connect(self._delete_week)
-        self._folder_tree.year_delete_requested.connect(self._delete_year)
-        left_layout.addWidget(self._folder_tree)
-
-        self._organize_btn = QPushButton("Porządkuj zdjęcia")
-        self._organize_btn.clicked.connect(self._organize_photos)
-        self._organize_btn.setEnabled(False)
-        left_layout.addWidget(self._organize_btn)
-
-        left.setMinimumWidth(180)
-        left.setMaximumWidth(280)
+        self._mode_combo = QComboBox()
+        for label, mode in (("Tygodnie", 'weeks'), ("Miesiące", 'months'),
+                            ("Wydarzenia", 'events')):
+            self._mode_combo.addItem(label, mode)
+        self._mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        left_layout.addWidget(self._mode_combo)
+        self.tree = FolderTree()
+        self.tree.group_selected.connect(self._on_group_selected)
+        self.tree.group_delete_requested.connect(self.delete_key)
+        left_layout.addWidget(self.tree)
+        organize_btn = QPushButton("Porządkuj zdjęcia…")
+        organize_btn.clicked.connect(lambda: self.organize())
+        left_layout.addWidget(organize_btn)
+        self._guarded.append(organize_btn)
+        left.setMinimumWidth(200)
+        left.setMaximumWidth(320)
         splitter.addWidget(left)
 
-        # Right panel: sort toolbar + thumbnail grid
         right = QWidget()
         right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(0, 2, 0, 0)
-        right_layout.setSpacing(2)
+        right_layout.setContentsMargins(0, 4, 0, 0)
+        self._filter_bar = FilterBar()
+        self._filter_bar.changed.connect(self.reload_view)
+        self.search_edit = self._filter_bar.search_edit
+        self.camera_combo = self._filter_bar.camera_combo
+        right_layout.addWidget(self._filter_bar)
 
         sort_bar = QHBoxLayout()
         sort_bar.setContentsMargins(4, 0, 4, 0)
         sort_bar.addWidget(QLabel("Sortuj:"))
-
-        self._sort_field_combo = QComboBox()
-        self._sort_field_combo.addItem("Po dacie", "date_taken")
-        self._sort_field_combo.addItem("Po nazwie", "filename")
-        self._sort_field_combo.currentIndexChanged.connect(self._on_sort_changed)
-        sort_bar.addWidget(self._sort_field_combo)
-
-        self._sort_order_combo = QComboBox()
-        self._sort_order_combo.addItem("Rosnąco ↑", True)
-        self._sort_order_combo.addItem("Malejąco ↓", False)
-        self._sort_order_combo.currentIndexChanged.connect(self._on_sort_changed)
-        sort_bar.addWidget(self._sort_order_combo)
+        self._sort_field = QComboBox()
+        self._sort_field.addItem("Po dacie", "date_taken")
+        self._sort_field.addItem("Po nazwie", "filename")
+        self._sort_order = QComboBox()
+        self._sort_order.addItem("Rosnąco ↑", True)
+        self._sort_order.addItem("Malejąco ↓", False)
+        for combo in (self._sort_field, self._sort_order):
+            combo.currentIndexChanged.connect(self._on_sort_changed)
+            sort_bar.addWidget(combo)
         sort_bar.addStretch()
-
+        self._selection_label = QLabel()
+        sort_bar.addWidget(self._selection_label)
         right_layout.addLayout(sort_bar)
 
-        self._thumb_grid = ThumbnailGrid()
-        self._thumb_grid.photo_selected.connect(self._open_viewer)
-        self._thumb_grid.photo_delete_requested.connect(self._delete_photo)
-        right_layout.addWidget(self._thumb_grid)
-
+        self.grid = ThumbnailGrid()
+        self.grid.photo_selected.connect(self._open_viewer)
+        self.grid.customContextMenuRequested.connect(self._show_photo_menu)
+        self.grid.itemSelectionChanged.connect(self._on_selection_changed)
+        right_layout.addWidget(self.grid)
         splitter.addWidget(right)
+        splitter.setSizes([240, 960])
 
-        splitter.setSizes([220, 880])
-        root_layout.addWidget(splitter)
+        status = QStatusBar()
+        self.setStatusBar(status)
+        self._status = QLabel("Gotowy")
+        status.addWidget(self._status)
+        self._progress = QProgressBar()
+        self._progress.setMaximumWidth(200)
+        self._cancel_btn = QPushButton("Anuluj")
+        self._cancel_btn.clicked.connect(self.cancel_task)
+        status.addPermanentWidget(self._progress)
+        status.addPermanentWidget(self._cancel_btn)
+        self._progress.hide()
+        self._cancel_btn.hide()
 
-        # Status bar
-        self._status_bar = QStatusBar()
-        self.setStatusBar(self._status_bar)
-        self._progress_bar = QProgressBar()
-        self._progress_bar.setMaximumWidth(200)
-        self._progress_bar.setVisible(False)
-        self._status_bar.addPermanentWidget(self._progress_bar)
-        self._status_label = QLabel("Gotowy")
-        self._status_bar.addWidget(self._status_label)
+    def _action(self, menu, text, handler, shortcut=None, guarded=True):
+        action = QAction(text, self)
+        if shortcut:
+            action.setShortcut(shortcut)
+        action.triggered.connect(lambda _checked=False: handler())
+        menu.addAction(action)
+        if guarded:
+            self._guarded.append(action)
+        return action
 
     def _build_menu(self):
-        menubar = self.menuBar()
+        bar = self.menuBar()
 
-        # --- Plik ---
-        file_menu = menubar.addMenu("Plik")
+        menu = bar.addMenu("Plik")
+        self._action(menu, "Otwórz katalog…", self._choose_catalog, "Ctrl+O")
+        self._action(menu, "Skanuj ponownie", self.rescan, "F5")
+        menu.addSeparator()
+        self._action(menu, "Importuj z urządzenia…", self._import_device, "Ctrl+I")
+        self._action(menu, "Importuj wybrane pliki…", self._import_files, "Ctrl+Shift+I")
+        self._action(menu, "Eksportuj zaznaczone…", self.export_selected, "Ctrl+E")
+        menu.addSeparator()
+        self._action(menu, "Zakończ", self.close, "Ctrl+Q", guarded=False)
 
-        open_action = QAction("Otwórz katalog…", self)
-        open_action.setShortcut("Ctrl+O")
-        open_action.triggered.connect(self._open_catalog_dir)
-        file_menu.addAction(open_action)
+        menu = bar.addMenu("Edycja")
+        self._action(menu, "Cofnij ostatnią operację", self.undo, "Ctrl+Z")
+        menu.addSeparator()
+        open_action = self._action(menu, "Otwórz", self._open_selected, guarded=False)
+        map_action = self._action(menu, "Pokaż na mapie", self._map_selected, guarded=False)
+        photo_actions = [
+            self._action(menu, "Dodaj / usuń z ulubionych", self.toggle_favorite, "Ctrl+D"),
+            self._action(menu, "Dodaj tagi…", self.add_tags_to_selected, "Ctrl+T"),
+            self._action(menu, "Usuń tag…", self.remove_tag_from_selected),
+            self._action(menu, "Obróć w lewo", lambda: self.rotate_selected(-90), "Ctrl+L"),
+            self._action(menu, "Obróć w prawo", lambda: self.rotate_selected(90), "Ctrl+R"),
+            self._action(menu, "Eksportuj…", self.export_selected),
+        ]
+        delete_action = self._action(menu, "Usuń zdjęcia…", self.delete_selected, "Del")
+        delete_action.setShortcutContext(Qt.WidgetShortcut)
+        self.grid.addAction(delete_action)
+        self._photo_actions = [open_action, map_action, *photo_actions, delete_action]
+        menu.addSeparator()
+        self._action(menu, "Opróżnij kosz katalogu…", self.empty_trash)
 
-        rescan_action = QAction("Skanuj ponownie", self)
-        rescan_action.setShortcut("F5")
-        rescan_action.triggered.connect(self._start_scan)
-        file_menu.addAction(rescan_action)
+        menu = bar.addMenu("Narzędzia")
+        self._action(menu, "Porządkuj zdjęcia…", self.organize)
+        self._action(menu, "Znajdź duplikaty", self.find_duplicates)
 
-        file_menu.addSeparator()
+        menu = bar.addMenu("Widok")
+        group = QActionGroup(self)
+        self._theme_actions = {}
+        for theme, label in (('light', "Jasny interfejs"), ('dark', "Ciemny interfejs")):
+            action = QAction(label, self, checkable=True)
+            action.triggered.connect(lambda _checked, t=theme: self._set_theme(t))
+            group.addAction(action)
+            menu.addAction(action)
+            self._theme_actions[theme] = action
 
-        import_action = QAction("Importuj z urządzenia…", self)
-        import_action.setShortcut("Ctrl+I")
-        import_action.triggered.connect(self._open_import_dialog)
-        file_menu.addAction(import_action)
+        menu = bar.addMenu("Pomoc")
+        self._action(menu, "O aplikacji", self._show_about, guarded=False)
 
-        import_single_action = QAction("Importuj pojedyncze zdjęcie…", self)
-        import_single_action.setShortcut("Ctrl+Shift+I")
-        import_single_action.triggered.connect(self._import_single_photo)
-        file_menu.addAction(import_single_action)
+    # ----------------------------------------------------------- okienka
 
-        file_menu.addSeparator()
+    def _confirm(self, title, text):
+        return QMessageBox.question(
+            self, title, text, QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        ) == QMessageBox.Yes
 
-        quit_action = QAction("Zakończ", self)
-        quit_action.setShortcut("Ctrl+Q")
-        quit_action.triggered.connect(self.close)
-        file_menu.addAction(quit_action)
+    def _info(self, title, text):
+        QMessageBox.information(self, title, text)
 
-        # --- Widok ---
-        view_menu = menubar.addMenu("Widok")
+    def _warn(self, title, text):
+        QMessageBox.warning(self, title, text)
 
-        theme_group = QActionGroup(self)
-        theme_group.setExclusive(True)
+    def _report_errors(self, errors, title="Nie wszystko się udało"):
+        if errors:
+            lines = [f"{e[0]}: {e[1]}" if isinstance(e, tuple) else str(e) for e in errors[:8]]
+            if len(errors) > 8:
+                lines.append(f"… i {len(errors) - 8} więcej")
+            self._warn(title, "\n".join(lines))
 
-        self._light_action = QAction("Jasny interfejs", self, checkable=True)
-        self._dark_action = QAction("Ciemny interfejs", self, checkable=True)
-        theme_group.addAction(self._light_action)
-        theme_group.addAction(self._dark_action)
-        self._light_action.triggered.connect(lambda: self._set_theme('light'))
-        self._dark_action.triggered.connect(lambda: self._set_theme('dark'))
-        view_menu.addAction(self._light_action)
-        view_menu.addAction(self._dark_action)
+    def _preview_moves(self, moves):
+        return OrganizeDialog(moves, self._root, self).exec_() == OrganizeDialog.Accepted
 
-        # --- Pomoc ---
-        help_menu = menubar.addMenu("Pomoc")
-        about_action = QAction("O aplikacji", self)
-        about_action.triggered.connect(self._show_about)
-        help_menu.addAction(about_action)
+    def _ask_duplicates(self, duplicates, new_count):
+        """'skip', 'all' albo None (anulowano)."""
+        box = QMessageBox(self)
+        box.setWindowTitle("Wykryto duplikaty")
+        box.setIcon(QMessageBox.Warning)
+        box.setText(f"<b>{len(duplicates)} plików ma identyczną zawartość jak pliki już "
+                    f"w katalogu lub w tej paczce.</b><br>Nowych plików: {new_count}.")
+        box.setDetailedText("\n".join(f"{f}\n    = {other}" for f, other in duplicates[:30]))
+        skip = box.addButton("Pomiń duplikaty", QMessageBox.AcceptRole)
+        everything = box.addButton("Importuj wszystkie", QMessageBox.ActionRole)
+        box.addButton("Anuluj", QMessageBox.RejectRole)
+        box.exec_()
+        return {skip: 'skip', everything: 'all'}.get(box.clickedButton())
 
-    def _apply_saved_theme(self):
-        theme = self._settings.value("theme", "light")
-        from PyQt5.QtWidgets import QApplication
-        app = QApplication.instance()
-        if theme == 'dark':
-            apply_dark_theme(app)
-            self._dark_action.setChecked(True)
-        else:
-            apply_light_theme(app)
-            self._light_action.setChecked(True)
+    # ------------------------------------------------------------ katalog
+
+    def _apply_theme(self, theme):
+        theme = 'dark' if theme == 'dark' else 'light'
+        (apply_dark_theme if theme == 'dark' else apply_light_theme)(QApplication.instance())
+        self._theme_actions[theme].setChecked(True)
 
     def _set_theme(self, theme):
-        from PyQt5.QtWidgets import QApplication
-        app = QApplication.instance()
-        if theme == 'dark':
-            apply_dark_theme(app)
-        else:
-            apply_light_theme(app)
+        self._apply_theme(theme)
         self._settings.setValue("theme", theme)
 
     def _restore_or_prompt(self):
         last = self._settings.value("catalog_root", "")
-        if last and Path(last).is_dir():
-            self._open_catalog(last)
-        else:
-            self._open_catalog_dir()
+        if not (last and Path(last).is_dir() and self.open_catalog(last)):
+            self._choose_catalog()
 
-    def _open_catalog_dir(self):
-        directory = QFileDialog.getExistingDirectory(
-            self, "Wybierz folder katalogu", str(Path.home())
-        )
-        if directory:
-            self._open_catalog(directory)
+    def _choose_catalog(self):
+        folder = QFileDialog.getExistingDirectory(self, "Wybierz folder katalogu", str(Path.home()))
+        if folder:
+            self.open_catalog(folder)
 
-    def _open_catalog(self, directory):
-        # Zatrzymaj poprzednie skanowanie
-        if self._scan_worker and self._scan_worker.isRunning():
-            self._scan_worker.quit()
-            self._scan_worker.wait(3000)
+    def open_catalog(self, directory):
+        if self.busy:
+            return False
+        try:
+            root = Path(directory).resolve()
+            conn = init_db(str(root / DB_NAME))
+        except Exception as e:
+            self._warn("Nie można otworzyć katalogu",
+                       f"{directory}\n\n{e}\n\nSprawdź uprawnienia do folderu i plik {DB_NAME}.")
+            return False
+        if self.conn:
+            self.conn.close()
+        self.conn, self._root, self._db_path = conn, root, str(root / DB_NAME)
+        self._view = None
+        self._filter_bar.reset()
+        self.grid.set_photos([])
+        self._settings.setValue("catalog_root", str(root))
+        self.setWindowTitle(f"Katalog Zdjęć — {root}")
+        self._refresh()
+        self.rescan()
+        return True
 
-        # Zamknij stare połączenie DB
-        if self._db_conn:
-            self._db_conn.close()
-            self._db_conn = None
+    # ------------------------------------------------------ zadania w tle
 
-        self._catalog_root = Path(directory)
-        self._db_path = str(self._catalog_root / ".photo_catalog.db")
-        self._settings.setValue("catalog_root", directory)
+    @property
+    def busy(self):
+        return self._task is not None
 
-        self._db_conn = init_db(self._db_path)
-        self.setWindowTitle(f"Katalog Zdjęć — {directory}")
-        self._refresh_tree()
-        self._start_scan()
+    def _set_busy(self, busy):
+        for element in self._guarded:
+            element.setEnabled(not busy)
+        self._progress.setVisible(busy)
+        self._cancel_btn.setVisible(busy)
 
-    def _start_scan(self):
-        if not self._catalog_root:
+    def _run(self, label, function, on_done):
+        if self.busy:
             return
-        # Zatrzymaj poprzedni worker jeśli jeszcze działa
-        if self._scan_worker and self._scan_worker.isRunning():
-            self._scan_worker.quit()
-            self._scan_worker.wait(3000)
+        task = Task(self._db_path, function, self)
+        task.progress.connect(
+            lambda current, total, name: self._on_progress(label, current, total, name))
+        task.finished.connect(lambda: self._task_finished(on_done))
+        self._task = task
+        self._status.setText(f"{label}…")
+        self._progress.setRange(0, 0)
+        self._set_busy(True)
+        task.start()
 
-        self._progress_bar.setVisible(True)
-        self._progress_bar.setValue(0)
-        self._status_label.setText("Skanowanie…")
-        self._organize_btn.setEnabled(False)
+    def _on_progress(self, label, current, total, name):
+        self._progress.setRange(0, total)
+        self._progress.setValue(current)
+        self._status.setText(f"{label}: {name} ({current}/{total})")
 
-        self._scan_worker = ScanWorker(str(self._catalog_root), self._db_path)
-        self._scan_worker.progress.connect(self._on_scan_progress)
-        self._scan_worker.finished.connect(self._on_scan_finished)
-        self._scan_worker.error.connect(self._on_scan_error)
-        self._scan_worker.start()
-
-    def _on_scan_progress(self, current, total, name):
-        if total > 0:
-            self._progress_bar.setMaximum(total)
-            self._progress_bar.setValue(current)
-        self._status_label.setText(f"Skanowanie: {name} ({current}/{total})")
-
-    def _on_scan_finished(self):
-        self._progress_bar.setVisible(False)
-        if self._db_conn:
-            self._db_conn.close()
-        self._db_conn = init_db(self._db_path)
-
-        if self._pending_organize:
-            self._pending_organize = False
-            self._status_label.setText("Skanowanie zakończone. Organizowanie zdjęć…")
-            try:
-                moves = organize_photos(str(self._catalog_root), self._db_conn, mode='move')
-                if moves:
-                    # Aktualizuj ścieżki w DB bez ponownego skanowania
-                    updates = [(dst, Path(dst).name, src) for src, dst in moves]
-                    self._db_conn.executemany(
-                        "UPDATE photos SET path=?, filename=? WHERE path=?", updates
-                    )
-                    self._db_conn.commit()
-                self._status_label.setText(
-                    f"Posegregowano {len(moves)} zdjęć do folderów rok/tydzień."
-                )
-            except Exception as e:
-                self._status_label.setText(f"Błąd organizowania: {e}")
+    def _task_finished(self, on_done):
+        task, self._task = self._task, None
+        self._set_busy(False)
+        if task.error is not None:
+            self._status.setText(f"Błąd: {task.error}")
+            self._warn("Błąd", task.error)
+            self._refresh()
         else:
-            self._status_label.setText("Skanowanie zakończone")
+            on_done(task.result)
+        task.deleteLater()
 
-        self._refresh_tree()
-        self._organize_btn.setEnabled(True)
+    def cancel_task(self):
+        if self._task:
+            self._task.finished.disconnect()
+            self._task.requestInterruption()
+            self._status.setText("Przerywanie…")
 
-    def _on_scan_error(self, msg):
-        self._progress_bar.setVisible(False)
-        self._status_label.setText(f"Błąd skanowania: {msg}")
-        QMessageBox.warning(self, "Błąd skanowania", msg)
+    def rescan(self):
+        if not self._root:
+            return
+        root = self._root
+        self._run("Skanowanie",
+                  lambda conn, report, stop: scan_catalog(conn, root, report, stop),
+                  self._scan_done)
 
-    def _refresh_tree(self):
-        if self._db_conn:
-            weeks = get_all_weeks(self._db_conn)
-            self._folder_tree.populate(weeks)
+    def _scan_done(self, result):
+        self._refresh()
+        self._status.setText(
+            f"{'Skanowanie przerwane' if result.cancelled else 'Skanowanie zakończone'}: "
+            f"nowe {result.added}, zmienione {result.updated}, usunięte wpisy {result.removed}")
+        self._report_errors(result.errors, "Pliki pominięte podczas skanowania")
+
+    # ----------------------------------------------------------- widok
+
+    def _year_groups(self):
+        mode = self._mode_combo.currentData()
+        years = {}
+        if mode == 'weeks':
+            for year, week in get_all_weeks(self.conn):
+                label, tooltip = week_label(year, week)
+                years.setdefault((year, ('iso-year', year)), []).append(
+                    (label, tooltip, ('week', year, week)))
+        elif mode == 'months':
+            for year, month in get_all_months(self.conn):
+                years.setdefault((year, ('cal-year', year)), []).append(
+                    (MONTHS[month - 1], f"{month:02d}.{year}", ('month', year, month)))
+        else:
+            for label, photos in group_events(search_photos(self.conn)):
+                first, last = photos[0]['date_taken'][:10], photos[-1]['date_taken'][:10]
+                year = int(first[:4])
+                years.setdefault((year, ('cal-year', year)), []).append(
+                    (f"{label}  ({len(photos)})", label, ('event', first, last)))
+        return [(year, key, children) for (year, key), children in years.items()]
+
+    def set_tree_mode(self, mode):
+        self._mode_combo.setCurrentIndex(self._mode_combo.findData(mode))
+
+    def _on_mode_changed(self):
+        self._view = None
+        self._refresh()
+
+    def _on_group_selected(self, key):
+        self._filter_bar.reset()
+        self.show_key(key)
+
+    def clear_filters(self):
+        self._filter_bar.clear()
+
+    def show_key(self, key):
+        self._view = key
+        self.reload_view()
+
+    def photos_for(self, key):
+        if not key or not self.conn:
+            return []
+        kind = key[0]
+        if kind == 'week':
+            return get_photos_by_week(self.conn, key[1], key[2])
+        if kind == 'month':
+            return get_photos_by_month(self.conn, key[1], key[2])
+        if kind == 'iso-year':
+            return get_photos_by_year(self.conn, key[1])
+        if kind == 'cal-year':
+            return search_photos(self.conn, date_from=f"{key[1]}-01-01",
+                                 date_to=f"{key[1]}-12-31")
+        if kind == 'event':
+            return search_photos(self.conn, date_from=key[1], date_to=key[2])
+        found = (get_photo_by_path(self.conn, path) for path in key[1])  # 'list'
+        return [photo for photo in found if photo]
+
+    def reload_view(self):
+        if not self.conn:
+            return
+        filters = self._filter_bar.filters()
+        if filters:
+            photos = search_photos(self.conn, **filters)
+        else:
+            photos = self.photos_for(self._view)
+        sortable = bool(filters) or not (self._view and self._view[0] == 'list')
+        self.grid.set_photos(photos, sortable)
+        self._on_selection_changed()
+
+    def _refresh(self):
+        if not self.conn:
+            return
+        self.tree.populate(self._year_groups())
+        self._filter_bar.set_cameras(all_cameras(self.conn))
+        self.reload_view()
 
     def _on_sort_changed(self):
-        field = self._sort_field_combo.currentData()
-        ascending = self._sort_order_combo.currentData()
-        self._thumb_grid.set_sort(field, ascending)
+        self.grid.set_sort(self._sort_field.currentData(), self._sort_order.currentData())
 
-    def _on_week_selected(self, year, week):
-        if self._db_conn:
-            photos = get_photos_by_week(self._db_conn, year, week)
-            self._thumb_grid.load_week(photos)
-            self._status_label.setText(f"{year} / Tydzień {week:02d} — {len(photos)} zdjęć")
+    def _on_selection_changed(self):
+        selected = len(self.grid.selected_paths())
+        total = len(self.grid.photos)
+        self._selection_label.setText(f"Zdjęć: {total}" + (
+            f", zaznaczone: {selected}" if selected else ""))
+
+    def _show_photo_menu(self, pos):
+        item = self.grid.itemAt(pos)
+        if not item:
+            return
+        if not item.isSelected():
+            self.grid.clearSelection()
+            item.setSelected(True)
+        menu = QMenu(self)
+        menu.addActions(self._photo_actions)
+        menu.exec_(self.grid.viewport().mapToGlobal(pos))
 
     def _open_viewer(self, path):
-        if not self._db_conn:
+        paths = self.grid.get_all_paths()
+        if not self.conn or path not in paths or self.busy:
             return
-        photo = get_photo_by_path(self._db_conn, path)
-        if not photo:
-            photo = {'path': path, 'filename': Path(path).name}
-        all_paths = self._thumb_grid.get_all_paths()
-        viewer = ImageViewer(photo, all_paths, db_conn=self._db_conn, parent=self)
-        viewer.photo_deleted.connect(self._delete_photo)
-        viewer.rotation_changed.connect(self._on_rotation_changed)
-        viewer.exec_()
+        ImageViewer(self.conn, paths, paths.index(path),
+                    on_delete=lambda p: self.delete_paths([p]), parent=self).exec_()
+        self._refresh()
 
-    def _on_rotation_changed(self, path, rotation):
-        """Update rotation in the thumbnail grid without reloading from DB."""
-        for photo in self._thumb_grid._photos:
-            if photo.get('path') == path:
-                photo['rotation'] = rotation
-                break
-        self._thumb_grid._apply_sort()
+    def _open_selected(self):
+        selected = self.grid.selected_paths()
+        if selected:
+            self._open_viewer(selected[0])
 
-    def _delete_photo(self, path):
-        """Usuwa pojedyncze zdjęcie z dysku i z bazy danych."""
+    def _map_selected(self):
+        for photo in self.grid.selected_photos():
+            if photo.get('lat') is not None and photo.get('lon') is not None:
+                open_on_map(photo['lat'], photo['lon'])
+                return
+        self._info("Brak lokalizacji", "Zaznaczone zdjęcie nie ma współrzędnych GPS.")
+
+    # ------------------------------------------------------ operacje
+
+    def delete_selected(self):
+        self.delete_paths(self.grid.selected_paths())
+
+    def delete_key(self, key):
+        self.delete_paths([p['path'] for p in self.photos_for(key)])
+
+    def delete_paths(self, paths):
+        """Po potwierdzeniu przenosi pliki do kosza katalogu."""
+        if self.busy or not paths:
+            return False
+        what = Path(paths[0]).name if len(paths) == 1 else f"plików: {len(paths)}"
+        if not self._confirm("Usuwanie", f"Usunąć {what}?\n\nPliki trafią do kosza katalogu. "
+                                         "Ctrl+Z je przywróci."):
+            return False
+        done, errors = delete_photos(self.conn, self._root, paths)
+        self._refresh()
+        self._status.setText(f"Usunięto plików: {done}")
+        self._report_errors(errors)
+        return not errors
+
+    def undo(self):
+        if self.busy or not self.conn:
+            return
+        last = last_operation(self.conn)
+        if not last:
+            self._info("Cofanie", "Nie ma czego cofać.")
+            return
+        _, kind, count = last
+        name = "usunięcie" if kind == 'delete' else "przeniesienie"
+        if not self._confirm("Cofanie", f"Cofnąć ostatnie {name} (plików: {count})?"):
+            return
+        _, done, errors = undo_last(self.conn, self._root)
+        self._refresh()
+        self._status.setText(f"Przywrócono plików: {done}")
+        self._report_errors(errors)
+
+    def empty_trash(self):
+        if self.busy or not self._root:
+            return
+        count = trash_count(self._root)
+        if not count:
+            self._info("Kosz katalogu", "Kosz jest pusty.")
+            return
+        if not self._confirm("Kosz katalogu",
+                             f"Przenieść {count} plików z kosza katalogu do Kosza systemowego?\n"
+                             "Ctrl+Z już ich nie przywróci. Na dyskach sieciowych i niektórych "
+                             "kartach Kosz systemowy może nie działać."):
+            return
         try:
-            Path(path).unlink(missing_ok=True)
+            empty_trash(self.conn, self._root)
         except Exception as e:
-            QMessageBox.warning(self, "Błąd", f"Nie można usunąć pliku:\n{e}")
+            self._warn("Kosz katalogu", f"Nie udało się opróżnić kosza:\n{e}")
             return
-        if self._db_conn:
-            from core.database import delete_photo as db_delete
-            db_delete(self._db_conn, path)
-        # Odśwież siatkę miniatur
-        current = self._thumb_grid.get_all_paths()
-        if path in current:
-            current.remove(path)
-            # Wczytaj zaktualizowaną listę z bazy dla bieżącego tygodnia
-            self._thumb_grid._photos = [
-                p for p in self._thumb_grid._photos if p.get('path') != path
-            ]
-            self._thumb_grid._apply_sort()
-        self._status_label.setText(f"Usunięto: {Path(path).name}")
+        self._status.setText("Kosz katalogu opróżniony")
 
-    def _delete_week(self, year, week):
-        """Usuwa wszystkie zdjęcia z danego tygodnia."""
-        from core.database import get_photos_by_week, delete_photos_by_week
-        photos = get_photos_by_week(self._db_conn, year, week)
-        reply = QMessageBox.question(
-            self, "Usuń tydzień",
-            f"Usunąć wszystkie zdjęcia z tygodnia {week:02d}/{year}?\n\n"
-            f"Liczba zdjęć: {len(photos)}\n\n"
-            "Pliki zostaną trwale usunięte z dysku.",
-            QMessageBox.Yes | QMessageBox.No
-        )
-        if reply != QMessageBox.Yes:
+    def organize(self):
+        if self.busy or not self.conn:
             return
-        errors = []
-        for photo in photos:
-            try:
-                Path(photo['path']).unlink(missing_ok=True)
-            except Exception as e:
-                errors.append(str(e))
-        delete_photos_by_week(self._db_conn, year, week)
-        # Usuń pusty folder tygodnia
-        week_dir = self._catalog_root / str(year) / f"W{week:02d}"
+        moves = plan_organize(self.conn, self._root)
+        if not moves:
+            self._info("Porządkowanie", "Wszystkie pliki są już w folderach rok/tydzień.")
+            return
+        if self._preview_moves(moves):
+            self._apply_moves(moves)
+
+    def _apply_moves(self, moves):
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            if week_dir.exists() and not any(week_dir.iterdir()):
-                week_dir.rmdir()
-                year_dir = week_dir.parent
-                if year_dir.exists() and not any(year_dir.iterdir()):
-                    year_dir.rmdir()
-        except Exception:
-            pass
-        self._thumb_grid.clear()
-        self._thumb_grid._photos = []
-        self._refresh_tree()
-        self._status_label.setText(f"Usunięto tydzień {week:02d}/{year} ({len(photos)} zdjęć).")
-        if errors:
-            QMessageBox.warning(self, "Ostrzeżenie", f"Niektórych plików nie można usunąć:\n" + "\n".join(errors[:5]))
+            done, errors = move_photos(self.conn, self._root, moves)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if self._view and self._view[0] == 'list':
+            self._view = None
+        self._refresh()
+        self._status.setText(f"Przeniesiono plików: {done} (Ctrl+Z cofa)")
+        self._report_errors(errors)
 
-    def _delete_year(self, year):
-        """Usuwa wszystkie zdjęcia z danego roku."""
-        from core.database import get_photos_by_year, delete_photos_by_year
-        photos = get_photos_by_year(self._db_conn, year)
-        reply = QMessageBox.question(
-            self, "Usuń cały rok",
-            f"Usunąć WSZYSTKIE zdjęcia z roku {year}?\n\n"
-            f"Liczba zdjęć: {len(photos)}\n\n"
-            "Pliki zostaną trwale usunięte z dysku.\n"
-            "Tej operacji nie można cofnąć!",
-            QMessageBox.Yes | QMessageBox.No
-        )
-        if reply != QMessageBox.Yes:
+    def rotate_selected(self, delta):
+        if self.busy:
             return
-        errors = []
-        for photo in photos:
-            try:
-                Path(photo['path']).unlink(missing_ok=True)
-            except Exception as e:
-                errors.append(str(e))
-        delete_photos_by_year(self._db_conn, year)
-        # Usuń pusty folder roku
-        year_dir = self._catalog_root / str(year)
-        try:
-            import shutil as _shutil
-            if year_dir.exists():
-                _shutil.rmtree(str(year_dir), ignore_errors=True)
-        except Exception:
-            pass
-        self._thumb_grid.clear()
-        self._thumb_grid._photos = []
-        self._refresh_tree()
-        self._status_label.setText(f"Usunięto rok {year} ({len(photos)} zdjęć).")
-        if errors:
-            QMessageBox.warning(self, "Ostrzeżenie", f"Niektórych plików nie można usunąć:\n" + "\n".join(errors[:5]))
+        for photo in self.grid.selected_photos():
+            update_rotation(self.conn, photo['path'], (photo.get('rotation') or 0) + delta)
+        self.reload_view()
 
-    def _organize_photos(self):
-        if not self._catalog_root or not self._db_conn:
+    def toggle_favorite(self):
+        photos = self.grid.selected_photos()
+        if self.busy or not photos:
             return
-        reply = QMessageBox.question(
-            self, "Porządkowanie zdjęć",
-            "Skopiować zdjęcia do podfolderów RRRR/Tydzień-nn?\n"
-            "(Oryginały pozostają bez zmian)",
-            QMessageBox.Yes | QMessageBox.No
-        )
-        if reply == QMessageBox.Yes:
-            try:
-                moves = organize_photos(str(self._catalog_root), self._db_conn, mode='copy')
-                QMessageBox.information(
-                    self, "Gotowe",
-                    f"Posegregowano {len(moves)} zdjęć do folderów rok/tydzień."
-                )
-            except Exception as e:
-                QMessageBox.warning(self, "Błąd", str(e))
+        set_favorite(self.conn, [p['path'] for p in photos],
+                     not all(p.get('favorite') for p in photos))
+        self.reload_view()
 
-    def _open_import_dialog(self):
-        if not self._catalog_root:
-            QMessageBox.information(
-                self, "Brak katalogu",
-                "Najpierw otwórz lub wybierz folder katalogu."
-            )
+    def add_tags_to_selected(self, text=None):
+        paths = self.grid.selected_paths()
+        if self.busy or not paths:
             return
-        from gui.import_dialog import ImportDialog
-        dlg = ImportDialog(str(self._catalog_root), db_conn=self._db_conn, parent=self)
-        dlg.import_completed.connect(self._on_import_completed)
-        dlg.exec_()
+        if text is None:
+            text, ok = QInputDialog.getText(self, "Dodaj tagi", "Tagi (po przecinku):")
+            if not ok:
+                return
+        add_tags(self.conn, paths, text.split(','))
+        self.reload_view()
 
-    def _import_single_photo(self):
-        if not self._catalog_root:
-            QMessageBox.information(
-                self, "Brak katalogu",
-                "Najpierw otwórz lub wybierz folder katalogu."
-            )
+    def remove_tag_from_selected(self):
+        paths = self.grid.selected_paths()
+        if self.busy or not paths:
             return
-        from core.scanner import SUPPORTED_EXTENSIONS
-        import shutil
-        from pathlib import Path as _Path
-        ext_list = " ".join(f"*{e} *{e.upper()}" for e in sorted(SUPPORTED_EXTENSIONS))
+        tags = sorted({tag for path in paths for tag in get_tags(self.conn, path)})
+        if not tags:
+            self._info("Tagi", "Zaznaczone zdjęcia nie mają tagów.")
+            return
+        tag, ok = QInputDialog.getItem(self, "Usuń tag", "Tag:", tags, 0, False)
+        if ok:
+            remove_tag(self.conn, paths, tag)
+            self.reload_view()
+
+    def export_selected(self, target=None):
+        paths = self.grid.selected_paths()
+        if self.busy or not paths:
+            return
+        if target is None:
+            target = QFileDialog.getExistingDirectory(self, "Eksportuj do", str(Path.home()))
+            if not target:
+                return
+        self._run("Eksport",
+                  lambda conn, report, stop: copy_files(paths, target, report, stop),
+                  lambda result: self._export_done(result, target))
+
+    def _export_done(self, result, target):
+        copied, errors = result
+        self._status.setText(f"Wyeksportowano plików: {len(copied)} → {target}")
+        self._report_errors(errors)
+
+    def find_duplicates(self):
+        if not self.conn:
+            return
+        self._run("Szukanie duplikatów",
+                  lambda conn, report, stop: find_catalog_duplicates(conn),
+                  self._duplicates_done)
+
+    def _duplicates_done(self, groups):
+        if not groups:
+            self._info("Duplikaty", "Nie znaleziono identycznych plików.")
+            return
+        self._filter_bar.reset()
+        self.show_key(('list', [p['path'] for group in groups for p in group]))
+        extra = [p['path'] for group in groups for p in group[1:]]
+        self.grid.select_paths(extra)
+        self._on_selection_changed()
+        self._info("Duplikaty", f"Grup identycznych plików: {len(groups)}.\n"
+                                f"Zaznaczono nadmiarowe kopie: {len(extra)}. "
+                                "Sprawdź je i naciśnij Delete.")
+
+    # ---------------------------------------------------------- import
+
+    def _require_catalog(self):
+        if self._root:
+            return True
+        self._info("Brak katalogu", "Najpierw otwórz lub wybierz folder katalogu.")
+        return False
+
+    def _import_device(self):
+        if not self._require_catalog():
+            return
+        dialog = ImportDialog(self)
+        if dialog.exec_() == ImportDialog.Accepted:
+            self.import_from(dialog.source)
+
+    def _import_files(self):
+        if not self._require_catalog():
+            return
+        extensions = " ".join(f"*{e} *{e.upper()}" for e in sorted(SUPPORTED_EXTENSIONS))
         paths, _ = QFileDialog.getOpenFileNames(
-            self, "Wybierz zdjęcia do importu", str(Path.home()),
-            f"Zdjęcia ({ext_list})",
-            options=QFileDialog.DontUseNativeDialog
-        )
-        if not paths:
+            self, "Wybierz zdjęcia do importu", str(Path.home()), f"Zdjęcia i filmy ({extensions})")
+        if paths:
+            self.import_from([Path(p) for p in paths])
+
+    def import_from(self, source):
+        """source: folder albo lista plików."""
+        if self.busy or not self._require_catalog():
             return
-        src_files = [_Path(p) for p in paths]
 
-        # Sprawdź duplikaty w bazie
-        if self._db_conn:
-            from core.database import find_duplicate_filenames
-            duplicates = find_duplicate_filenames(self._db_conn, [f.name for f in src_files])
-            if duplicates:
-                src_files = _ask_about_duplicates(self, duplicates, src_files)
-                if src_files is None:
-                    return  # anulowano
+        def analyze(conn, report, stop):
+            files = source if isinstance(source, list) else find_media(source)
+            new, duplicates = split_duplicates(conn, files, stop)
+            return new, duplicates, stop()
 
-        dest = self._catalog_root / "Import"
-        dest.mkdir(parents=True, exist_ok=True)
-        for src in src_files:
-            dst = dest / src.name
-            counter = 1
-            while dst.exists():
-                dst = dest / f"{src.stem}_{counter}{src.suffix}"
-                counter += 1
-            shutil.copy2(str(src), str(dst))
-        self._pending_organize = True
-        self._status_label.setText(f"Zaimportowano {len(src_files)} zdjęć. Skanowanie i organizowanie…")
-        self._start_scan()
+        self._run("Sprawdzanie źródła", analyze, self._import_analyzed)
 
-    def _on_import_completed(self, dest_folder):
-        self._pending_organize = True
-        self._status_label.setText("Import zakończony. Skanowanie i organizowanie…")
-        self._start_scan()
+    def _import_analyzed(self, result):
+        new, duplicates, cancelled = result
+        if cancelled:
+            self._status.setText("Import przerwany")
+            return
+        files = list(new)
+        if duplicates:
+            choice = self._ask_duplicates(duplicates, len(new))
+            if choice is None:
+                self._status.setText("Import anulowany")
+                return
+            if choice == 'all':
+                files += [f for f, _ in duplicates]
+        if not files:
+            self._status.setText("Brak nowych plików do zaimportowania")
+            return
+        root = self._root
+
+        def copy(conn, report, stop):
+            copied, errors = copy_files(files, root / "Import", report, stop)
+            scan_catalog(conn, root)  # także po przerwaniu: baza ma znać skopiowane pliki
+            return copied, errors
+
+        self._run("Kopiowanie", copy, self._import_copied)
+
+    def _import_copied(self, result):
+        copied, errors = result
+        self._refresh()
+        moves = plan_organize(self.conn, self._root, only=copied)
+        if moves:
+            self._apply_moves(moves)  # porządkujemy wyłącznie nowe pliki
+        self._status.setText(f"Zaimportowano plików: {len(copied)}")
+        self._report_errors(errors)
+
+    # -------------------------------------------------------------- reszta
 
     def _show_about(self):
         QMessageBox.about(
@@ -553,16 +679,16 @@ class MainWindow(QMainWindow):
             "<b>Katalog Zdjęć</b><br><br>"
             "Autor: <b>Marek Zettel</b><br>"
             "<a href='https://zetmar.net.pl'>https://zetmar.net.pl</a><br><br>"
-            "Automatycznie sortuje zdjęcia do folderów RRRR/Tydzień-nn<br>"
-            "na podstawie danych EXIF.<br><br>"
-            "Współrzędne GPS otwierane są w OpenStreetMap.<br>"
-            "Import zdjęć z aparatu, telefonu, USB i kart SD."
+            "Katalog zdjęć i filmów porządkowanych według daty wykonania.<br>"
+            "Współrzędne GPS otwierane są w OpenStreetMap."
         )
 
     def closeEvent(self, event):
-        if self._scan_worker and self._scan_worker.isRunning():
-            self._scan_worker.quit()
-            self._scan_worker.wait(2000)
-        if self._db_conn:
-            self._db_conn.close()
+        if self._task:
+            self._task.requestInterruption()
+            self._task.wait()
+            self._task = None
+        if self.conn:
+            self.conn.close()
+            self.conn = None
         super().closeEvent(event)

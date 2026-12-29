@@ -23,10 +23,13 @@ jobs:
 
       - name: Zainstaluj zależności
         run: |
-          pip install Pillow PyQt5 exifread pytest
-          sudo apt-get install -y python3-pyqt5 libgl1 libglib2.0-0 2>/dev/null || true
+          sudo apt-get update -qq
+          sudo apt-get install -y libgl1 libegl1 libglib2.0-0 libxkbcommon0 libfontconfig1 libdbus-1-3
+          pip install -r requirements.txt
 
       - name: Uruchom testy
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: python3 -m pytest tests/ -v
 
   # ============================================================
@@ -46,7 +49,7 @@ jobs:
 
       - name: Zainstaluj zależności
         run: |
-          pip install Pillow PyQt5 exifread pyinstaller
+          pip install -r requirements.txt pyinstaller
 
       - name: Zbuduj EXE (PyInstaller)
         run: python -m PyInstaller photo_catalog.spec --noconfirm
@@ -57,7 +60,8 @@ jobs:
       - name: Zbuduj instalator (Inno Setup)
         run: |
           mkdir -p dist\installer
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer_windows.iss
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '1.1' }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" installer_windows.iss
 
       - name: Wgraj instalator jako artefakt
         uses: actions/upload-artifact@v4
@@ -71,7 +75,7 @@ jobs:
   build-appimage:
     name: Linux AppImage
     needs: tests
-    runs-on: ubuntu-20.04    # starsza dla maksymalnej zgodności glibc
+    runs-on: ubuntu-22.04    # najstarszy dostępny obraz = najlepsza zgodność glibc
     steps:
       - uses: actions/checkout@v4
 
@@ -88,7 +92,7 @@ jobs:
             libxkbcommon-x11-0 fuse libfuse2
 
       - name: Zainstaluj zależności Python
-        run: pip install Pillow PyQt5 exifread pyinstaller
+        run: pip install -r requirements.txt pyinstaller
 
       - name: Zbuduj AppImage
         run: bash build_appimage.sh

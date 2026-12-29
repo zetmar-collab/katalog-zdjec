@@ -47,7 +47,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-python -m pip install --quiet "Pillow>=10.0" "PyQt5>=5.15" "exifread>=3.0"
+python -m pip install --quiet -r requirements.txt
 if errorlevel 1 (
     echo  BLAD: Instalacja pakietow Python nie powiodla sie.
     pause
@@ -136,7 +136,7 @@ mkdir "dist\installer" >nul 2>&1
 if errorlevel 1 (
     echo  BLAD: Inno Setup nie mogl zbudowac instalatora.
 ) else (
-    echo  Instalator gotowy: dist\installer\KatalogZdjec_Instalator_v1.0.exe
+    echo  Instalator gotowy: dist\installer\KatalogZdjec_Instalator_v1.1.exe
 )
 echo.
 
@@ -148,9 +148,9 @@ echo.
 echo   Folder aplikacji (przenoszalny):
 echo     dist\KatalogZdjec\KatalogZdjec.exe
 echo.
-if exist "dist\installer\KatalogZdjec_Instalator_v1.0.exe" (
+if exist "dist\installer\KatalogZdjec_Instalator_v1.1.exe" (
     echo   Instalator Windows:
-    echo     dist\installer\KatalogZdjec_Instalator_v1.0.exe
+    echo     dist\installer\KatalogZdjec_Instalator_v1.1.exe
     echo.
 )
 echo   Aby przetestowac aplikacje:

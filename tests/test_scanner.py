@@ -3,7 +3,6 @@ import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from datetime import datetime
-from unittest.mock import patch, MagicMock
 
 from core.scanner import _parse_exif_date, date_to_year_week, read_exif, SUPPORTED_EXTENSIONS
 from core.gps import parse_gps_dms

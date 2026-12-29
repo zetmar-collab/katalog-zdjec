@@ -3,13 +3,14 @@
 Aplikacja do automatycznego porządkowania i przeglądania zdjęć.
 Sortuje fotografie do folderów **rok / tydzień** na podstawie danych EXIF,
 obsługuje import z aparatu, telefonu, USB i kart SD.
-Obsługuje formaty JPEG, PNG, TIFF oraz zdjęcia RAW (CR2, CR3, NEF, ARW, DNG i inne).
+Obsługuje formaty JPEG, PNG, TIFF, HEIC, zdjęcia RAW (CR2, CR3, NEF, ARW, DNG i inne)
+oraz filmy MP4, MOV, M4V i AVI.
 
 ## Pobierz
 
 | Platforma | Plik |
 |-----------|------|
-| 🪟 Windows 10/11 | [KatalogZdjec_Instalator_v1.0.exe](../../releases/latest) |
+| 🪟 Windows 10/11 | [KatalogZdjec_Instalator_v1.1.exe](../../releases/latest) |
 | 🐧 Linux x86_64 | [KatalogZdjec-x86_64.AppImage](../../releases/latest) |
 
 ---
@@ -34,6 +35,8 @@ Obsługuje formaty JPEG, PNG, TIFF oraz zdjęcia RAW (CR2, CR3, NEF, ARW, DNG i 
 | PyQt5    | 5.15 lub nowszy        |
 | Pillow   | 10.0 lub nowszy        |
 | exifread | 3.0 lub nowszy         |
+| pillow-heif | 0.16 lub nowszy     |
+| Send2Trash | 1.8 lub nowszy       |
 
 ---
 
@@ -83,7 +86,7 @@ Pobierz Python 3.x z oficjalnej strony: **https://www.python.org/downloads/**
 
 1. Kliknij dwukrotnie plik **`build_windows.bat`**.
 2. Skrypt automatycznie:
-   - zainstaluje zależności (Pillow, PyQt5, exifread, PyInstaller),
+   - zainstaluje zależności z `requirements.txt` oraz PyInstaller,
    - skompiluje aplikację do folderu `dist\KatalogZdjec\`,
    - opcjonalnie zbuduje instalator `.exe` (jeśli zainstalowano Inno Setup).
 
@@ -96,7 +99,7 @@ dist\KatalogZdjec\KatalogZdjec.exe
 
 **Instalator Windows** (wymaga Inno Setup 6.x — https://jrsoftware.org/isinfo.php):
 ```
-dist\installer\KatalogZdjec_Instalator_v1.0.exe
+dist\installer\KatalogZdjec_Instalator_v1.1.exe
 ```
 Uruchom plik instalatora i postępuj zgodnie z instrukcjami kreatora.
 
@@ -112,57 +115,84 @@ Uruchom plik instalatora i postępuj zgodnie z instrukcjami kreatora.
 
 ## Obsługa aplikacji
 
-### Panel lewy — Drzewo folderów
+### Panel lewy — drzewo
 
-- Wyświetla strukturę **Rok → Tydzień** na podstawie dat EXIF zdjęć.
-- Kliknij na tydzień, aby zobaczyć miniatury zdjęć z tego okresu.
-- Kliknij **prawym przyciskiem myszy** na tydzień lub rok, aby go usunąć.
-- Przycisk **„Porządkuj zdjęcia"** — kopiuje zdjęcia do podfolderów rok/tydzień.
+- Trzy widoki: **Tygodnie**, **Miesiące**, **Wydarzenia** (nowe wydarzenie po ponad dobie przerwy).
+- Kliknij rok, tydzień, miesiąc lub wydarzenie, aby zobaczyć zdjęcia.
+- Menu pod prawym przyciskiem usuwa zdjęcia z danej grupy (inne pliki w folderach zostają).
 
-### Panel prawy — Siatka miniatur
+### Porządkowanie
 
-- Wyświetla miniatury zdjęć z wybranego tygodnia.
-- Kliknij miniaturę, aby otworzyć podgląd pełnego zdjęcia.
-- **Sortowanie:** ustaw kolejność po dacie lub nazwie pliku (rosnąco / malejąco).
+**„Porządkuj zdjęcia…”** pokazuje listę „skąd → dokąd”, a po akceptacji **przenosi** pliki do
+folderów `RRRR/Wnn`. Operację można cofnąć (`Ctrl+Z`). Pliki towarzyszące (np. `.xmp`, `.aae`)
+nie są przenoszone.
 
-### Przeglądarka zdjęć
+### Wyszukiwanie i filtry
 
-- Strzałki `←` / `→` — poprzednie / następne zdjęcie.
-- Kółko myszy — powiększanie i pomniejszanie.
-- Przyciski **↺ Obróć lewo / ↻ Obróć prawo** — obrót zapamiętywany między sesjami.
-- Przycisk **GPS** — otwiera lokalizację zdjęcia w przeglądarce (OpenStreetMap).
-- Przycisk **Usuń** — trwale usuwa zdjęcie z dysku i bazy danych.
-- Obsługa RAW: CR2, CR3, NEF, ARW, DNG, ORF, RW2, RAF i inne.
+Pole szukania (nazwa, folder, tag) oraz filtry: aparat, zdjęcia/filmy, GPS, ulubione, zakres dat.
+Działają na całym katalogu.
 
-### Import zdjęć
+### Siatka miniatur
 
-| Opcja                          | Opis                                              |
-|--------------------------------|---------------------------------------------------|
-| **Plik → Importuj z urządzenia** (`Ctrl+I`) | Import wielu zdjęć z folderu (aparat, USB, karta SD) |
-| **Plik → Importuj pojedyncze zdjęcie** (`Ctrl+Shift+I`) | Wybierz jeden lub kilka plików ręcznie |
+- Dwuklik lub `Enter` otwiera podgląd.
+- `Ctrl`/`Shift` + klik zaznacza wiele plików: można je usunąć, obrócić, wyeksportować,
+  oznaczyć tagami lub jako ulubione (★).
 
-Po imporcie aplikacja automatycznie skanuje i porządkuje nowe zdjęcia.
+### Przeglądarka
 
-> **Duplikaty:** aplikacja wykrywa pliki o tej samej nazwie i pyta, czy je pominąć czy zaimportować ponownie.
+Strzałki zmieniają zdjęcie, kółko myszy powiększa, `0` dopasowuje do okna.
+Filmy (▶) otwierają się w systemowym odtwarzaczu.
+
+### Usuwanie i cofanie
+
+Usunięte pliki trafiają do kosza katalogu (folder `.kosz`), skąd przywraca je `Ctrl+Z`.
+**Edycja → Opróżnij kosz katalogu** przenosi je do Kosza systemowego.
+
+### Import
+
+Import z urządzenia (`Ctrl+I`) lub wybranych plików (`Ctrl+Shift+I`) kopiuje pliki do folderu
+`Import`, a potem przenosi **tylko te nowe** do folderów rok/tydzień.
+Duplikaty są rozpoznawane po zawartości (SHA-256), nie po nazwie.
+W Windows telefon podłączony w trybie MTP nie jest wykrywany — skopiuj zdjęcia na dysk i wskaż folder.
+
+**Narzędzia → Znajdź duplikaty** pokazuje identyczne pliki i zaznacza nadmiarowe kopie.
+
+### Baza katalogu
+
+Plik `.photo_catalog.db` w folderze katalogu. Przy pierwszym uruchomieniu nowej wersji
+powstaje jego kopia `.photo_catalog.db.bak`. Ścieżki są względne, więc katalog można przenosić.
+Zmiana nazwy lub folderu pliku poza aplikacją kasuje jego tagi i ulubione.
 
 ### Wygląd
 
-Przełącz między jasnym a ciemnym interfejsem: **Widok → Jasny / Ciemny interfejs**.
-Wybór jest zapamiętywany między sesjami.
+**Widok → Jasny / Ciemny interfejs**. Wybór jest zapamiętywany.
 
 ---
 
 ## Skróty klawiszowe
 
-| Skrót           | Działanie                        |
-|-----------------|----------------------------------|
-| `Ctrl+O`        | Otwórz folder katalogu           |
-| `Ctrl+I`        | Importuj z urządzenia            |
-| `Ctrl+Shift+I`  | Importuj pojedyncze zdjęcie      |
-| `F5`            | Skanuj katalog ponownie          |
-| `Ctrl+Q`        | Zakończ aplikację                |
-| `←` / `→`       | Poprzednie / następne zdjęcie    |
-| Kółko myszy     | Powiększenie w przeglądarce      |
+| Skrót | Działanie |
+|---|---|
+| `Ctrl+O` | Otwórz folder katalogu |
+| `F5` | Skanuj ponownie (tylko nowe i zmienione pliki) |
+| `Ctrl+I` / `Ctrl+Shift+I` | Import z urządzenia / wybranych plików |
+| `Ctrl+E` | Eksportuj zaznaczone |
+| `Ctrl+Z` | Cofnij usunięcie lub przeniesienie |
+| `Delete` | Usuń zaznaczone |
+| `Ctrl+D` | Ulubione |
+| `Ctrl+T` | Dodaj tagi |
+| `Ctrl+L` / `Ctrl+R` | Obróć w lewo / prawo |
+| `←` `→`, `+` `−`, `0`, `F` | W przeglądarce: nawigacja, zoom, dopasuj, ulubione |
+| `Ctrl+Q` | Zakończ |
+
+---
+
+## Testy
+
+```bash
+pip install -r requirements.txt
+python -m pytest tests
+```
 
 ---
 

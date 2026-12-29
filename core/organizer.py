@@ -1,45 +1,27 @@
-import shutil
 from pathlib import Path
 
+from core.actions import unique_path
 from core.database import get_all_weeks, get_photos_by_week
 
 
-def _unique_dest(dst):
-    if not dst.exists():
-        return dst
-    stem = dst.stem
-    suffix = dst.suffix
-    parent = dst.parent
-    counter = 1
-    while True:
-        candidate = parent / f"{stem}_{counter}{suffix}"
-        if not candidate.exists():
-            return candidate
-        counter += 1
+def plan_organize(conn, root, only=None):
+    """Lista (skąd, dokąd) układająca pliki w RRRR/Wnn. Niczego nie zmienia.
 
+    `only` ogranicza plan do wskazanych plików (np. świeżo zaimportowanych)."""
+    root = Path(root).resolve()
+    wanted = None if only is None else {Path(p) for p in only}
+    moves, taken = [], set()
 
-def organize_photos(root, db_conn, mode='copy'):
-    root = Path(root)
-    weeks = get_all_weeks(db_conn)
-    moves = []
-
-    for year, week in weeks:
-        photos = get_photos_by_week(db_conn, year, week)
-        dest_dir = root / str(year) / f"W{week:02d}"
-        dest_dir.mkdir(parents=True, exist_ok=True)
-
-        for photo in photos:
+    for year, week in get_all_weeks(conn):
+        dest_dir = root / str(year) / f'W{week:02d}'
+        for photo in get_photos_by_week(conn, year, week):
             src = Path(photo['path'])
-            if not src.exists():
+            if wanted is not None and src not in wanted:
                 continue
-            intended = dest_dir / src.name
-            if src == intended:
-                continue  # już w docelowym miejscu — nic nie rób
-            dst = _unique_dest(intended)
-            if mode == 'move':
-                shutil.move(str(src), str(dst))
-            else:
-                shutil.copy2(str(src), str(dst))
+            if src.parent == dest_dir or not src.exists():
+                continue
+            dst = unique_path(dest_dir / src.name, taken)
+            taken.add(dst)
             moves.append((str(src), str(dst)))
 
     return moves

@@ -1,4 +1,6 @@
 Pillow>=10.0
 PyQt5>=5.15
 exifread>=3.0
+pillow-heif>=0.16
+Send2Trash>=1.8
 pytest>=7.0

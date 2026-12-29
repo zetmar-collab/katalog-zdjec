@@ -1,25 +1,14 @@
-from PyQt5.QtCore import Qt, pyqtSignal, QSize
-from PyQt5.QtGui import QIcon, QPixmap, QImage, QTransform
-from PyQt5.QtWidgets import (
-    QListWidget, QListWidgetItem, QAbstractItemView, QMenu, QAction
-)
+from PyQt5.QtCore import QSize, Qt, pyqtSignal
+from PyQt5.QtGui import QIcon, QPixmap
+from PyQt5.QtWidgets import QAbstractItemView, QListWidget, QListWidgetItem
 
-from core.gps import open_on_map
+from gui.images import rotated
 
 THUMB_SIZE = 150
 
 
-def _blob_to_pixmap(blob):
-    if not blob:
-        return None
-    img = QImage()
-    img.loadFromData(blob)
-    return QPixmap.fromImage(img)
-
-
 class ThumbnailGrid(QListWidget):
     photo_selected = pyqtSignal(str)
-    photo_delete_requested = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -27,84 +16,58 @@ class ThumbnailGrid(QListWidget):
         self.setIconSize(QSize(THUMB_SIZE, THUMB_SIZE))
         self.setGridSize(QSize(THUMB_SIZE + 20, THUMB_SIZE + 30))
         self.setResizeMode(QListWidget.Adjust)
-        self.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.setMovement(QListWidget.Static)
+        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.customContextMenuRequested.connect(self._show_context_menu)
-        self.itemDoubleClicked.connect(self._on_double_click)
-        self._photos = []
+        self.itemActivated.connect(lambda item: self.photo_selected.emit(item.data(Qt.UserRole)))
+        self.photos = []
         self._sort_field = 'date_taken'   # 'date_taken' | 'filename'
         self._sort_asc = True
+        self._sortable = True
 
-    def load_week(self, photos):
-        self._photos = list(photos)
-        self._apply_sort()
+    def set_photos(self, photos, sortable=True):
+        """`sortable=False` zachowuje kolejność (np. grupy duplikatów)."""
+        selected = set(self.selected_paths())
+        self.photos = list(photos)
+        self._sortable = sortable
+        self._rebuild()
+        self.select_paths(selected)
 
     def set_sort(self, field, ascending):
         self._sort_field = field
         self._sort_asc = ascending
-        self._apply_sort()
+        self.set_photos(self.photos, self._sortable)
 
-    def _apply_sort(self):
-        def key(p):
-            val = p.get(self._sort_field) or ''
-            return val.lower() if isinstance(val, str) else val
-
-        self._photos.sort(key=key, reverse=not self._sort_asc)
+    def _rebuild(self):
+        if self._sortable:
+            self.photos.sort(key=lambda p: (p.get(self._sort_field) or '').casefold(),
+                             reverse=not self._sort_asc)
         self.clear()
-        for photo in self._photos:
-            item = QListWidgetItem(photo.get('filename', ''))
-            pixmap = _blob_to_pixmap(photo.get('thumbnail_blob'))
-            if pixmap:
-                rotation = int(photo.get('rotation') or 0)
-                if rotation:
-                    transform = QTransform().rotate(rotation)
-                    pixmap = pixmap.transformed(transform, Qt.SmoothTransformation)
-                item.setIcon(QIcon(pixmap))
-            item.setData(Qt.UserRole, photo)
-            item.setToolTip(photo.get('filename', ''))
+        for photo in self.photos:
+            marks = ('★ ' if photo.get('favorite') else '') + (
+                '▶ ' if photo.get('media_type') == 'video' else '')
+            item = QListWidgetItem(marks + photo['filename'])
+            if photo.get('thumbnail_blob'):
+                pixmap = QPixmap()
+                pixmap.loadFromData(photo['thumbnail_blob'])
+                item.setIcon(QIcon(rotated(pixmap, int(photo.get('rotation') or 0))))
+            item.setData(Qt.UserRole, photo['path'])
+            item.setToolTip(f"{photo['filename']}\n{photo.get('date_taken') or ''}\n{photo['path']}")
             self.addItem(item)
 
-    def _current_photo(self, pos=None):
-        if pos is not None:
-            item = self.itemAt(pos)
-        else:
-            items = self.selectedItems()
-            item = items[0] if items else None
-        return item.data(Qt.UserRole) if item else None
-
-    def _on_double_click(self, item):
-        photo = item.data(Qt.UserRole)
-        if photo:
-            self.photo_selected.emit(photo['path'])
-
-    def _show_context_menu(self, pos):
-        photo = self._current_photo(pos)
-        if not photo:
-            return
-
-        menu = QMenu(self)
-
-        open_action = QAction("Otwórz", self)
-        open_action.triggered.connect(lambda: self.photo_selected.emit(photo['path']))
-        menu.addAction(open_action)
-
-        map_action = QAction("Pokaż na mapie", self)
-        has_gps = photo.get('lat') is not None and photo.get('lon') is not None
-        map_action.setEnabled(has_gps)
-        if has_gps:
-            map_action.triggered.connect(lambda: open_on_map(photo['lat'], photo['lon']))
-        menu.addAction(map_action)
-
-        exif_action = QAction("Pokaż EXIF", self)
-        exif_action.triggered.connect(lambda: self.photo_selected.emit(photo['path']))
-        menu.addAction(exif_action)
-
-        menu.addSeparator()
-        delete_action = QAction("Usuń zdjęcie…", self)
-        delete_action.triggered.connect(lambda: self.photo_delete_requested.emit(photo['path']))
-        menu.addAction(delete_action)
-
-        menu.exec_(self.mapToGlobal(pos))
-
     def get_all_paths(self):
-        return [p['path'] for p in self._photos]
+        return [p['path'] for p in self.photos]
+
+    def selected_paths(self):
+        return [self.item(i).data(Qt.UserRole) for i in range(self.count())
+                if self.item(i).isSelected()]
+
+    def selected_photos(self):
+        selected = set(self.selected_paths())
+        return [p for p in self.photos if p['path'] in selected]
+
+    def select_paths(self, paths):
+        wanted = set(paths)
+        for i in range(self.count()):
+            item = self.item(i)
+            item.setSelected(item.data(Qt.UserRole) in wanted)

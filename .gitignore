@@ -12,3 +12,7 @@ dist_linux/
 build/
 build_appimage/
 releases/
+
+# Dane katalogu
+.kosz/
+.photo_catalog.db.bak

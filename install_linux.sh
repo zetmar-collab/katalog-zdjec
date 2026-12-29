@@ -16,7 +16,6 @@ LAUNCHER="$BIN_DIR/$APP_ID"
 DESKTOP_FILE="$HOME/.local/share/applications/$APP_ID.desktop"
 ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
 ICON_FILE="$ICON_DIR/$APP_ID.svg"
-CONFIG_FILE="$HOME/.config/PhotoCatalog/PhotoCatalog.conf"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # --------------------------------------------------------------------------- #
@@ -41,33 +40,7 @@ uninstall() {
     echo -e "${BLUE}=== Odinstalowywanie aplikacji ${APP_NAME} ===${NC}"
     echo
 
-    # --- Pytanie o zdjęcia (PRZED usunięciem aplikacji) ---
-    CATALOG_ROOT=""
-    if [[ -f "$CONFIG_FILE" ]]; then
-        CATALOG_ROOT=$(grep -m1 "^catalog_root=" "$CONFIG_FILE" 2>/dev/null | sed 's/^catalog_root=//' | tr -d '\r\n')
-    fi
-
-    if [[ -n "$CATALOG_ROOT" && -d "$CATALOG_ROOT" ]]; then
-        echo -e "${YELLOW}Znaleziono katalog ze zdjęciami: $CATALOG_ROOT${NC}"
-        echo
-        echo -e "${RED}UWAGA: Ta operacja jest nieodwracalna!${NC}"
-        read -r -p "Czy usunąć WSZYSTKIE zdjęcia z katalogu? (t/N): " DEL_PHOTOS
-        if [[ "$DEL_PHOTOS" == "t" || "$DEL_PHOTOS" == "T" ]]; then
-            read -r -p "Jesteś pewien? Wpisz TAK aby potwierdzić: " CONFIRM
-            if [[ "$CONFIRM" == "TAK" ]]; then
-                warn "Usuwanie zdjęć z: $CATALOG_ROOT ..."
-                rm -rf "$CATALOG_ROOT"
-                success "Katalog ze zdjęciami usunięty."
-            else
-                info "Anulowano — zdjęcia pozostają nienaruszone."
-            fi
-        else
-            info "Zdjęcia pozostają nienaruszone w: $CATALOG_ROOT"
-        fi
-    else
-        info "Zdjęcia nie są zarządzane przez instalator — pozostają bez zmian."
-    fi
-
+    info "Folder ze zdjęciami nie jest usuwany."
     echo
 
     # --- Usunięcie plików aplikacji ---
@@ -146,14 +119,16 @@ NEED_PIP=false
 python3 -c "import PyQt5" 2>/dev/null   || NEED_PIP=true
 python3 -c "import PIL"   2>/dev/null   || NEED_PIP=true
 python3 -c "import exifread" 2>/dev/null || NEED_PIP=true
+python3 -c "import pillow_heif" 2>/dev/null || NEED_PIP=true
+python3 -c "import send2trash" 2>/dev/null || NEED_PIP=true
 
 if $NEED_PIP; then
     info "Instalowanie brakujących pakietów Python (pip)..."
     # Spróbuj --user, a w razie blokady PEP 668 użyj --break-system-packages
     pip3 install --user --quiet \
-        "Pillow>=10.0" "PyQt5>=5.15" "exifread>=3.0" 2>/dev/null || \
+        -r "$SCRIPT_DIR/requirements.txt" 2>/dev/null || \
     pip3 install --user --quiet --break-system-packages \
-        "Pillow>=10.0" "PyQt5>=5.15" "exifread>=3.0" 2>/dev/null || \
+        -r "$SCRIPT_DIR/requirements.txt" 2>/dev/null || \
     warn "Pip nie mógł zainstalować pakietów — zostaną użyte wersje systemowe."
     success "Pakiety pip przetworzone."
 else

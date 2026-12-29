@@ -2,30 +2,11 @@ import sys
 import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-import sqlite3
-
 from core.database import init_db, upsert_photo, get_photos_by_week, get_all_weeks, get_photo_by_path
 
 
 def _in_memory_db():
-    conn = sqlite3.connect(':memory:')
-    conn.row_factory = sqlite3.Row
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS photos (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            path TEXT UNIQUE NOT NULL,
-            filename TEXT NOT NULL,
-            date_taken TEXT,
-            week INTEGER,
-            year INTEGER,
-            lat REAL,
-            lon REAL,
-            thumbnail_blob BLOB
-        )
-    """)
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_year_week ON photos(year, week)")
-    conn.commit()
-    return conn
+    return init_db(':memory:')
 
 
 SAMPLE_PHOTO = {

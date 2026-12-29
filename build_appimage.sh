@@ -66,8 +66,6 @@ cp -r "$DIST_LINUX/$APP_NAME/." "$APPDIR/"
 cat > "$APPDIR/AppRun" << 'APPRUN'
 #!/usr/bin/env bash
 HERE="$(dirname "$(readlink -f "${0}")")"
-export QT_QPA_PLATFORM_PLUGIN_PATH="$HERE/PyQt5/Qt5/plugins/platforms"
-export QT_PLUGIN_PATH="$HERE/PyQt5/Qt5/plugins"
 exec "$HERE/KatalogZdjec" "$@"
 APPRUN
 chmod +x "$APPDIR/AppRun"
@@ -99,13 +97,14 @@ fi
 success "AppDir przygotowany"
 
 # --- 5. Pobranie appimagetool ------------------------------------------------
-if [[ ! -x "$APPIMAGETOOL" ]]; then
-    info "Pobieranie appimagetool..."
-    curl -L -o "$APPIMAGETOOL" \
-        "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage"
-    chmod +x "$APPIMAGETOOL"
-    success "appimagetool pobrany"
-fi
+APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
+APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+info "Pobieranie appimagetool..."
+curl --fail -L -o "$APPIMAGETOOL" "$APPIMAGETOOL_URL"
+echo "$APPIMAGETOOL_SHA256  $APPIMAGETOOL" | sha256sum --check --quiet || \
+    error "Zła suma kontrolna appimagetool — przerywam"
+chmod +x "$APPIMAGETOOL"
+success "appimagetool pobrany i zweryfikowany"
 
 # --- 6. Budowanie AppImage ---------------------------------------------------
 info "Budowanie AppImage..."

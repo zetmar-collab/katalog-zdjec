@@ -8,7 +8,9 @@
 ; =============================================================================
 
 #define MyAppName      "Katalog Zdjęć"
-#define MyAppVersion   "1.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "1.1"
+#endif
 #define MyAppPublisher "Marek Zettel"
 #define MyAppURL       "https://zetmar.net.pl"
 #define MyAppExeName   "KatalogZdjec.exe"
